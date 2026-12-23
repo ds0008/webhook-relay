@@ -1,7 +1,11 @@
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
+from http import HTTPStatus
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from delivery import DeliveryError, DeliveryQueue
 
@@ -44,3 +48,51 @@ class DeliveryTests(unittest.TestCase):
         self.send.side_effect = [DeliveryError("busy"), None]
         self.assertTrue(self.queue.deliver(*self.event))
         self.assertEqual(self.queue.list_dead_letters(), [])
+
+    def test_attempts_survive_restart_and_successful_replay(self):
+        self.send.side_effect = [DeliveryError("busy", status_code=HTTPStatus.SERVICE_UNAVAILABLE), DeliveryError("timeout")]
+        queue = DeliveryQueue(self.path, self.send, max_attempts=2, record_history=True)
+        self.assertFalse(queue.deliver(*self.event))
+        with self.assertRaises(ValueError):
+            queue.deliver(*self.event)
+        reopened = DeliveryQueue(self.path, Mock(return_value=204), record_history=True)
+        self.assertTrue(reopened.replay("evt-1"))
+        rows = reopened.attempt_history("evt-1")
+        self.assertEqual([(r["status_code"], r["error"]) for r in rows],
+                         [(503, "busy"), (None, "timeout"), (204, None)])
+        for row in rows:
+            self.assertEqual(set(row), {"timestamp", "latency_ms", "status_code", "error"})
+            self.assertEqual(datetime.fromisoformat(row["timestamp"]).tzinfo, timezone.utc)
+            self.assertGreaterEqual(row["latency_ms"], 0)
+        self.assertEqual(reopened.list_dead_letters(), [])
+        self.assertEqual(reopened.attempt_history("missing"), [])
+
+    def test_history_is_opt_in_and_scoped_to_event(self):
+        self.send.side_effect = [None, True, None, 201]
+        self.assertTrue(self.queue.deliver(*self.event))
+        self.assertEqual(self.queue.attempt_history("evt-1"), [])
+        queue = DeliveryQueue(self.path, self.send, record_history=True)
+        for key in ("evt-1", "evt-1", "evt-2"):
+            self.assertTrue(queue.deliver(key, *self.event[1:]))
+        self.assertEqual([r["status_code"] for r in queue.attempt_history("evt-1")], [None, None])
+        self.assertEqual(queue.attempt_history("evt-2")[0]["status_code"], 201)
+
+    def test_latency_excludes_other_attempts(self):
+        self.send.side_effect = [DeliveryError("busy"), 200]
+        queue = DeliveryQueue(self.path, self.send, record_history=True)
+        with patch("delivery.perf_counter", side_effect=[1, 1.125, 3, 3.25]):
+            self.assertTrue(queue.deliver(*self.event))
+        self.assertEqual([r["latency_ms"] for r in queue.attempt_history("evt-1")], [125, 250])
+
+    def test_failed_queue_write_rolls_back_only_the_final_attempt(self):
+        queue = DeliveryQueue(self.path, self.send, max_attempts=2, record_history=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("""
+                CREATE TRIGGER reject_insert BEFORE INSERT ON dead_letters
+                BEGIN SELECT RAISE(ABORT, 'write failed'); END
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "write failed"):
+            queue.deliver(*self.event)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(len(queue.attempt_history("evt-1")), 1)
+        self.assertEqual(queue.list_dead_letters(), [])
